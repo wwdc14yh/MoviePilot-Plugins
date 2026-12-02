@@ -554,6 +554,39 @@ class ShareEngine:
             self.store.update_job(job_id, temp_path=temp_show_dir)
         else:
             temp_show_dir = job["temp_path"]
+            if is_whole_show:
+                # 断点续做: 旧版只等目录出现就存了 temp_path, 复制
+                # 可能还在跑、甚至改名撞了预建的空目录; 先一次核对
+                # 临时目录内容是否齐全 (已齐全时不耗时)。不齐全就
+                # 删了残留重拷, 避免分享空文件夹 (4100016); 这里
+                # 不等: 重试距上次失败已隔一段时间, 仍不齐就是卡住
+                # 了, 重拷比干等更快, 新拷自带 600 秒落地等待。
+                temp_cid = None
+                try:
+                    temp_cid = self._temp_show_cid(temp_show_dir)
+                except Exception:
+                    temp_cid = None
+                complete = False
+                if temp_cid is not None:
+                    complete, _, _ = self._tree_landed(
+                        temp_cid, int(job["source_id"]))
+                if not complete:
+                    self._log("warning",
+                              "临时目录内容不完整或已不存在, 删除重拷: %s",
+                              temp_show_dir)
+                    if temp_cid is not None:
+                        try:
+                            self.client.delete([temp_cid])
+                        except Exception as exc:
+                            self._log("warning",
+                                      "删除残留临时目录失败 (继续重拷): %s",
+                                      exc)
+                    self.store.update_job(job_id, temp_path="")
+                    self._check_stop()
+                    self.store.update_job(job_id, status="copying")
+                    temp_show_dir = self._copy_to_temp(
+                        task, job, unit, en_title, tmdbid)
+                    self.store.update_job(job_id, temp_path=temp_show_dir)
         # 3) 创建分享 + 长期 + 固定码
         if not job.get("share_code"):
             self._check_stop()
@@ -674,27 +707,32 @@ class ShareEngine:
         except Exception:
             # 暂存目录不存在是正常情况, 其它错误也先放过 (后续步骤会报错)
             pass
-        temp_show_cid = self.client.ensure_dir(temp_show_path)
         source_dir = unit.get("source_dir") or {}
         source_cid = source_dir.get("cid") or job["source_id"]
         is_whole_show = job["season_number"] == -1
         if is_whole_show:
-            # 整剧: 复制整剧目录到临时根, 再改名剧目录 + 各季内文件
+            # 整剧: 复制整剧目录到临时根, 再改名剧目录 + 各季内文件。
+            # 注意不要预建英文剧目录: 复制后改名会撞同名空目录,
+            # 分享可能拿到空目录 (4100016); 也不只等目录出现:
+            # 115 复制是异步的, 大剧集目录先出现、文件后到, 必须
+            # 等内容全部落地再改名、分享 (按季分支早就是这么等的)。
             self._log("info", "开始复制整剧到临时路径: %s",
                       job["show_name"])
             resp = self.client.copy([int(source_cid)], temp_root_cid)
             self._log("info", "复制请求已提交 (state=%s), 等待落地: %s",
                       resp.get("state") if isinstance(resp, dict) else "?",
                       job["show_name"])
-            # 整剧复制的落地判定: 临时根下出现中文剧名目录
             if not self._wait_dir(temp_root_cid, job["show_name"]):
                 raise P115Error("复制到临时路径超时 (整剧)")
             copied_cid = self.client.getid(
                 "%s/%s" % (self.config.temp_path, job["show_name"]))
+            if not self._wait_tree_landed(copied_cid, int(source_cid)):
+                raise P115Error("复制到临时路径超时 (整剧内容未齐)")
             self.client.rename(copied_cid, en_show_name)
             self._rename_tree(copied_cid, en_title, job["show_name"])
         else:
             # 按季: 复制 Season N 目录到临时剧目录, 再改名季内文件
+            temp_show_cid = self.client.ensure_dir(temp_show_path)
             season_name = "Season %d" % job["season_number"]
             files = unit.get("files") or []
             self._log("info", "开始复制 %s 到临时路径 (%d 个文件)",
@@ -790,6 +828,78 @@ class ShareEngine:
                               season_name, int(now - start), have)
             time.sleep(5)
         raise P115Error("复制到临时路径超时 (%s)" % season_name)
+
+    def _tree_video_sizes(self, show_cid):
+        """递归列出剧目录下的视频文件, 按目录桶分组返回
+        {桶: [size, ...] 排序后}。桶 = 季号 (Season N 归一为 S<N>)
+        或目录原名 (非季子目录) 或 '' (剧目录直属文件)。
+        只比大小不比文件名: 重命名只改名前缀, 大小不变, 故
+        重命名前后、断点续做时都能用。"""
+        sizes = {}
+        try:
+            items = self.client.list_dir(show_cid)
+        except Exception:
+            return sizes
+        for item in items:
+            if item["is_dir"]:
+                no = _season_no_of(item["name"])
+                key = "S%d" % no if no is not None else item["name"]
+                bucket = sizes.setdefault(key, [])
+                try:
+                    files = self.client.list_dir(item["cid"])
+                except Exception:
+                    continue
+                for f in files:
+                    if not f["is_dir"] and _is_video(f["name"]):
+                        bucket.append(int(f["size"]))
+            elif _is_video(item["name"]):
+                sizes.setdefault("", []).append(int(item["size"]))
+        for bucket in sizes.values():
+            bucket.sort()
+        return sizes
+
+    def _tree_landed(self, temp_show_cid, source_show_cid):
+        """临时剧目录是否已与源剧目录内容一致 (视频文件按桶比大小,
+        0.2% 误差, 与按季等待同一口径)。返回 (complete, landed, total)。"""
+        expect = self._tree_video_sizes(source_show_cid)
+        got = self._tree_video_sizes(temp_show_cid)
+        total = sum(len(v) for v in expect.values())
+        if set(got) != set(expect):
+            landed = sum(len(got.get(k, [])) for k in expect)
+            return False, min(landed, total), total
+        landed = 0
+        for key, exp_list in expect.items():
+            got_list = got[key]
+            if len(got_list) != len(exp_list):
+                landed += min(len(got_list), len(exp_list))
+                continue
+            for exp_size, got_size in zip(exp_list, got_list):
+                if abs(got_size - exp_size) <= max(1, exp_size * 0.002):
+                    landed += 1
+        return landed == total, landed, total
+
+    def _wait_tree_landed(self, temp_show_cid, source_show_cid,
+                          timeout=COPY_WAIT_TIMEOUT):
+        """等临时剧目录内容全部落地 (与源剧目录视频文件一致)。
+        115 复制是异步的: 目录先出现、文件后到, 只等目录出现就
+        分享会在大剧集上撞 4100016「不允许分享空文件夹」。
+        每 30 秒记一条等待进度。超时返回 False。"""
+        start = time.time()
+        deadline = start + timeout
+        last_log = start
+        while time.time() < deadline:
+            self._check_stop()
+            complete, landed, total = self._tree_landed(
+                temp_show_cid, source_show_cid)
+            if complete:
+                return True
+            now = time.time()
+            if now - last_log >= 30:
+                last_log = now
+                self._log("info", "复制等待中: 临时剧目录已落地 %d/%d 个文件",
+                          landed, total)
+            time.sleep(5)
+        return False
 
     def _rename_files(self, dir_cid, source_files, en_title, zh_title):
         """重命名目录内文件 (只换中文剧名前缀)。"""
