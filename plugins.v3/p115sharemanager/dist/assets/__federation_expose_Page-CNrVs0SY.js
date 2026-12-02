@@ -133,6 +133,9 @@ const selectedId = ref('');
 const selectedJobId = ref('');
 const loading = ref(false);
 const running = ref(false);
+// 正在分享的作业 id (只让点的那张卡片转圈; 旧版共用 running,
+// 点一张「立即分享」会让所有卡片的按钮一起 loading)
+const sharingJobId = ref(null);
 const message = ref('');
 const taskDialog = ref({ show: false, editing: null, form: null });
 const taskConfirmDelete = ref({ show: false });
@@ -442,7 +445,7 @@ function askShareNow(job) {
 }
 async function shareNow(job, skipDelay) {
   shareConfirm.value.show = false;
-  running.value = true;
+  sharingJobId.value = job.id;
   try {
     const params = new URLSearchParams({
       job_id: job.id,
@@ -461,7 +464,7 @@ async function shareNow(job, skipDelay) {
   } catch (e) {
     message.value = '分享失败: ' + (e?.message || e);
   } finally {
-    running.value = false;
+    sharingJobId.value = null;
   }
 }
 async function retryJob(job) {
@@ -1015,7 +1018,7 @@ return (_ctx, _cache) => {
                                         color: "primary",
                                         variant: "tonal",
                                         "prepend-icon": "mdi-share-variant",
-                                        loading: running.value,
+                                        loading: sharingJobId.value === job.id,
                                         onClick: _withModifiers($event => (askShareNow(job)), ["stop"])
                                       }, {
                                         default: _withCtx(() => [...(_cache[81] || (_cache[81] = [
@@ -1891,6 +1894,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-8e9ec946"]]);
+const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-5359dd63"]]);
 
 export { Page as default };

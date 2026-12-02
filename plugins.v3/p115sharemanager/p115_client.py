@@ -331,11 +331,16 @@ class P115ClientWrapper:
         self._call(self._client.fs_rename_app, pairs, **IOS_KW)
 
     def delete(self, ids):
-        """删除文件/目录到回收站。"""
+        """删除文件/目录到回收站。
+        注意: _call 本身不判 state (只处理限流/登录), 这里必须
+        像 copy() 一样检查 state=False, 否则 115 拒删 (如回收站
+        已满) 会被静默吞掉: 作业照样报 done, 源文件却还留在原地。"""
         ids = [int(i) for i in ids]
         if not ids:
             return
-        self._call(self._client.fs_delete_app, ids, **IOS_KW)
+        resp = self._call(self._client.fs_delete_app, ids, **IOS_KW)
+        if isinstance(resp, dict) and resp.get("state") is False:
+            raise P115Error("115 删除被拒绝: %s" % resp)
 
     def recyclebin_clean(self, password):
         """清空回收站 (需 6 位安全密码, 默认不做)。

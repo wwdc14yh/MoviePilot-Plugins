@@ -637,21 +637,93 @@ class ShareEngine:
         self._log("info", "作业 %s 分享完成: %s",
                   job.get("show_name"), job.get("share_url"))
 
+    # 115 删目录是异步的: 一笔删除提交后, 在后台真正搬走前再删
+    # 同一目录会报 990019「操作尚未执行完成, 请稍后再试」。此
+    # 时不应直接判失败——等一轮、复查目标还在不在: 已不在说明
+    # 先前的删除已完成, 直接算成功; 还在则重删。
+    _DELETE_BUSY_ERRNO = "990019"
+    _DELETE_BUSY_WAIT_SECONDS = 60
+    _DELETE_BUSY_MAX_ROUNDS = 3
+
+    def _sleep_seconds(self, seconds):
+        """按 1 秒分片睡, 便于响应停止信号。"""
+        end = time.monotonic() + seconds
+        while True:
+            self._check_stop()
+            remain = end - time.monotonic()
+            if remain <= 0:
+                return
+            time.sleep(min(1.0, remain))
+
+    def _path_gone(self, path):
+        """路径是否已不在 115 上 (getid 抛 '不存在' 即不在;
+        其它错误继续抛)。"""
+        try:
+            self.client.getid(path)
+            return False
+        except Exception as exc:  # noqa: BLE001
+            if "不存在" in str(exc):
+                return True
+            raise
+
+    def _delete_with_busy_retry(self, ids, path_to_check, describe):
+        """删目标: 遇 990019 (已有删除在后台进行) 时等一轮再复查——
+        目标已不在即算成功, 还在则重删, 最多 3 轮。删除本身报
+        '不存在' 也算成功 (目标已不在)。"""
+        for attempt in range(self._DELETE_BUSY_MAX_ROUNDS + 1):
+            try:
+                self.client.delete(ids)
+                return
+            except P115Error as exc:
+                msg = str(exc)
+                if "不存在" in msg:
+                    self._log("info", "%s 已不在 (删除时 115 称不存在)",
+                              describe)
+                    return
+                if self._DELETE_BUSY_ERRNO not in msg:
+                    raise
+                if attempt >= self._DELETE_BUSY_MAX_ROUNDS:
+                    raise
+                self._log("warning",
+                          "删除 %s 时 115 称已有删除在进行 (990019), "
+                          "等 %d 秒后复查",
+                          describe, self._DELETE_BUSY_WAIT_SECONDS)
+                self._sleep_seconds(self._DELETE_BUSY_WAIT_SECONDS)
+                if path_to_check and self._path_gone(path_to_check):
+                    self._log("info", "%s 已不在 (先前的删除已完成)",
+                              describe)
+                    return
+
     def _delete_source(self, task, job, unit):
         """删源: 按季删 Season 目录, 整剧删剧目录, 无 Season 子目录
-        的剧只删该季的文件。"""
+        的剧只删该季的文件。删前记一条日志 (删什么、cid 是多少),
+        否则删没删、删的对不对, 日志里完全看不出来。"""
         if job["season_number"] == -1:
-            self.client.delete([int(job["source_id"])])
+            self._log("info", "删除源文件夹: %s (cid %s)",
+                      job.get("show_name"), job["source_id"])
+            self._delete_with_busy_retry(
+                [int(job["source_id"])],
+                (job.get("source_path") or ""),
+                "源文件夹 %s" % job.get("show_name"))
             return
         source_dir = unit.get("source_dir") or {}
         name = source_dir.get("name") or ""
         if SEASON_DIR_RE.match(name):
-            self.client.delete([int(source_dir["cid"])])
+            path = ((job.get("source_path") or "").rstrip("/")
+                    + "/" + name)
+            self._log("info", "删除源季目录: %s (cid %s)",
+                      name, source_dir.get("cid"))
+            self._delete_with_busy_retry(
+                [int(source_dir["cid"])], path, "源季目录 %s" % name)
             return
         files = unit.get("files") or []
         fids = [int(f["fid"]) for f in files if f.get("fid")]
         if fids:
-            self.client.delete(fids)
+            self._log("info", "删除源文件 %d 个: %s",
+                      len(fids), job.get("show_name"))
+            # 散文件无单一路径可复查, 只重试删除本身
+            self._delete_with_busy_retry(
+                fids, "", "源文件 (%s)" % job.get("show_name"))
 
     def _temp_show_cid(self, temp_show_dir):
         return self.client.getid(temp_show_dir)

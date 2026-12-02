@@ -109,7 +109,7 @@ class P115ShareManager(_PluginBase):
     plugin_desc = "监听 115 网盘剧集, TMDB 判完结后自动复制到临时路径、" \
         "英文重命名、创建长期分享并推送到 Telegram 频道, 随后按配置删除或保留源文件夹。"
     plugin_icon = "P115ShareManager.png"
-    plugin_version = "0.1.13"
+    plugin_version = "0.1.16"
     plugin_author = "Hu"
     author_url = ""
     plugin_config_prefix = "p115sharemanager_"
