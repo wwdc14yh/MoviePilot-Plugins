@@ -78,5 +78,18 @@
     "name": "115 剧集分享管家",
     "system_version": ">=3.0.0",
     "version": "0.1.16"
+  },
+  "SubscribeRuleAutoBind": {
+    "author": "Hu",
+    "description": "新建订阅后自动按类型绑优先级规则组（电影→电影，电视剧→电视剧）并开洗版；另有定时兜底扫，补绑漏网与存量未绑订阅。只填空，不覆盖手动设置。",
+    "history": {
+      "v0.1.0": "初版：监听宿主 SubscribeAdded 事件，新建订阅后立即按类型补绑规则组（电影→「电影」，电视剧→「电视剧」）并开洗版（best_version=1，全集洗版默认关）；宿主 get_service 每 5 分钟兜底扫，补绑事件漏掉的与存量未绑订阅；只填空、不覆盖已有规则组。规则组字段名运行时在真实订阅对象上探测（真机版本与源码分支模型不一致），探不到时只处理洗版开关并记日志。"
+    },
+    "icon": "SubscribeRuleAutoBind.png",
+    "labels": "订阅,洗版,规则组",
+    "level": 1,
+    "name": "订阅规则自动绑定",
+    "system_version": ">=3.0.0",
+    "version": "0.1.0"
   }
 }
