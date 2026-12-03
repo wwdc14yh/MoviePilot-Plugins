@@ -591,7 +591,15 @@ class SyncEngine:
     # ---------- 移动模式: 校验后删源 ----------
 
     def _delete_source(self, task, state):
-        """移动模式在目标校验通过后删源文件, 成功后清掉状态行。
+        """移动模式在目标校验通过后删源文件。
+
+        同步记录保留为 done (已同步): 删行会让文件从「已同步」与
+        全部状态分类里消失 (v0.7.2 及之前: _apply_done 刚用
+        upsert_done 写下的 done 行, 在这里又被 delete_state 删掉,
+        前端 /files 与计数全读 sync_state, 文件就哪都找不到了)。
+        源端消失标记也不适用于移动模式的 done 行: 源是插件按规则
+        删的, 不是异常消失, 下轮扫描的 mark_missing_as_gone 对
+        移动任务只标 failed 行 (见 _run_task)。
 
         返回 True 表示源已删除 (或本来就不存在)。
         """
@@ -601,7 +609,6 @@ class SyncEngine:
         except Exception as exc:
             self._log("移动模式删源失败 (下轮重试) " + source_path + ": " + str(exc))
             return False
-        self.store.delete_state(state["state_key"])
         if task.delete_empty_dirs:
             self._cleanup_empty_dirs(task, source_path)
         return True
@@ -959,8 +966,14 @@ class SyncEngine:
         if task.mode != "backup" and walk_complete:
             # 备份模式只增不减: 源端消失不标记 gone;
             # 遍历不完整 (有目录没列出来) 时也不标记, 防误判
+            # 移动模式: done 行的源是插件校验通过后自己删的, 源端消失
+            # 是正常终态, 应继续留在「已同步」里, 只标记 failed 行;
+            # 同步模式源消失才是异常, done/failed 都标记。
+            gone_statuses = (
+                ("failed",) if task.mode == "move" else ("done", "failed")
+            )
             tsum.gone_marked = self.store.mark_missing_as_gone(
-                seen_keys, task_id=task.id
+                seen_keys, task_id=task.id, statuses=gone_statuses
             )
 
         self._log(

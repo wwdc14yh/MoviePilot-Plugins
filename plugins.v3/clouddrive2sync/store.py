@@ -510,20 +510,27 @@ class SyncStore:
             )
             self._conn.commit()
 
-    def mark_missing_as_gone(self, seen_keys, task_id=None, now=None):
-        """本轮没见到的 done/failed 记录标记 source_gone, 返回标记条数。"""
+    def mark_missing_as_gone(self, seen_keys, task_id=None, now=None,
+                             statuses=("done", "failed")):
+        """本轮没见到的 done/failed 记录标记 source_gone, 返回标记条数。
+
+        statuses 可收窄: 移动模式的 done 行源是插件按规则删的
+        (不是异常消失), 应继续留在「已同步」里, 只标记 failed 行,
+        调用方传 statuses=("failed",)。
+        """
         now = now if now is not None else time.time()
         with self._lock:
+            placeholders = ", ".join("?" * len(statuses))
+            sql = (
+                "SELECT state_key FROM sync_state "
+                "WHERE status IN (%s)" % placeholders
+            )
+            params = list(statuses)
             if task_id is None:
-                rows = self._conn.execute(
-                    "SELECT state_key FROM sync_state "
-                    "WHERE status IN ('done', 'failed')"
-                ).fetchall()
+                rows = self._conn.execute(sql, params).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT state_key FROM sync_state "
-                    "WHERE status IN ('done', 'failed') AND task_id = ?",
-                    (task_id,),
+                    sql + " AND task_id = ?", params + [task_id]
                 ).fetchall()
             missing = [r[0] for r in rows if r[0] not in seen_keys]
             for key in missing:
