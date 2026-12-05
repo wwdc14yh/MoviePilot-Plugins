@@ -94,6 +94,17 @@ QR_PLATFORMS = [
 QR_SESSION_TTL = 600  # 扫码会话有效期 (秒)
 
 
+# 分享历史事件 -> 前端表格 (操作/结果) 的显示映射。
+# 前端按 item.action / item.result 渲染: result 为 "success" 显示
+# 绿色「成功」, 其它值原样显示为红色 (如 "失败")。
+_HISTORY_DISPLAY = {
+    "shared": ("分享", "success"),
+    "pushed": ("推送", "success"),
+    "done": ("完成", "success"),
+    "failed": ("失败", "失败"),
+}
+
+
 def _mask_config(data):
     data = dict(data)
     for key in _SECRET_FIELDS:
@@ -109,7 +120,7 @@ class P115ShareManager(_PluginBase):
     plugin_desc = "监听 115 网盘剧集, TMDB 判完结后自动复制到临时路径、" \
         "英文重命名、创建长期分享并推送到 Telegram 频道, 随后按配置删除或保留源文件夹。"
     plugin_icon = "P115ShareManager.png"
-    plugin_version = "0.1.16"
+    plugin_version = "0.1.17"
     plugin_author = "Hu"
     author_url = ""
     plugin_config_prefix = "p115sharemanager_"
@@ -479,9 +490,20 @@ class P115ShareManager(_PluginBase):
         if self._store is None:
             return {"items": [], "total": 0, "limit": int(limit),
                     "offset": int(offset)}
-        items = self._store.list_history(
+        rows = self._store.list_history(
             job_id=job_id or None, limit=int(limit), offset=int(offset))
         total = self._store.count_history(job_id or None)
+        # 历史表只存 event/detail; 前端表格读 item.action/item.result,
+        # 旧版这里原样返回导致两列全是空/失败: 每行都显示「失败」,
+        # 哪怕那行是分享/推送成功事件 (详情里明明是分享链接)。
+        # v0.1.17 起在后端补上这两列, 前端不用改 (已发布的 dist
+        # 就是按这两个字段渲染的)。
+        items = []
+        for row in rows:
+            action, result = _HISTORY_DISPLAY.get(
+                row.get("event") or "",
+                (row.get("event") or "", "失败"))
+            items.append({**row, "action": action, "result": result})
         return {"items": items, "total": total, "limit": int(limit),
                 "offset": int(offset)}
 

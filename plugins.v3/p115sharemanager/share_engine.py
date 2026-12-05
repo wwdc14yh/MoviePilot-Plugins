@@ -803,13 +803,20 @@ class ShareEngine:
             self.client.rename(copied_cid, en_show_name)
             self._rename_tree(copied_cid, en_title, job["show_name"])
         else:
-            # 按季: 复制 Season N 目录到临时剧目录, 再改名季内文件
+            # 按季: 只复制该季的视频文件到临时剧目录 (不再整目录复制):
+            # 神医助手写的 .nfo/-mediainfo.json/-thumb.jpg/season.nfo
+            # 等附带文件会随整目录复制进分享, 回读校验拿分享内全部
+            # 文件名与只含视频的预期清单比会对不上 (2026-12-05
+            # 欧美剧 15 个作业因此失败); 也避免分享里多出附带文件。
             temp_show_cid = self.client.ensure_dir(temp_show_path)
             season_name = "Season %d" % job["season_number"]
             files = unit.get("files") or []
-            self._log("info", "开始复制 %s 到临时路径 (%d 个文件)",
+            self._log("info", "开始复制 %s 到临时路径 (%d 个视频文件)",
                       season_name, len(files))
-            resp = self.client.copy([int(source_cid)], temp_show_cid)
+            season_cid = self.client.ensure_dir(
+                "%s/%s" % (temp_show_path, season_name))
+            resp = self.client.copy(
+                [int(f["fid"]) for f in files], season_cid)
             self._log("info", "复制请求已提交 (state=%s), 等待落地: %s",
                       resp.get("state") if isinstance(resp, dict) else "?",
                       season_name)
@@ -974,12 +981,24 @@ class ShareEngine:
         return False
 
     def _rename_files(self, dir_cid, source_files, en_title, zh_title):
-        """重命名目录内文件 (只换中文剧名前缀)。"""
+        """重命名目录内文件 (只换中文剧名前缀)。
+        一律按目标目录 (临时副本) 里实际文件的 id 改名: 旧版直接
+        用 source_files 的 fid, 按季分支传的是源目录文件的 id,
+        改名改到了源文件上, 临时副本里的中文名没改, 回读校验
+        (预期英文名) 对不上 (2026-12-05 欧美剧: 塔尔萨 S03E01、
+        指环王 S01E06/E07、S02E01/E02/E07)。整剧分支传的已是
+        临时目录里列出来的文件, 按名查 id 结果相同, 行为不变。"""
+        try:
+            current = {i["name"]: i["fid"]
+                       for i in self.client.list_dir(dir_cid)
+                       if not i["is_dir"]}
+        except P115Error:
+            current = {}
         pairs = []
         for f in source_files:
             new_name = _rename_file_name(f["name"], en_title, zh_title)
-            if new_name != f["name"]:
-                pairs.append((f["fid"], new_name))
+            if new_name != f["name"] and f["name"] in current:
+                pairs.append((current[f["name"]], new_name))
         if pairs:
             self.client.rename_many(pairs)
 
@@ -1086,6 +1105,7 @@ class ShareEngine:
             expect_names = {
                 i["name"] for i in self.client.list_dir(unit_cid)
                 if i["is_dir"]}
+            ok = snap_names == expect_names
         else:
             # 按季: 剧目录 -> Season 目录 -> 重命名后的文件
             season_dir = self._snap_child_dir(
@@ -1099,13 +1119,24 @@ class ShareEngine:
             inner = self._snap_with_retry(
                 share_code, self.config.receive_code,
                 cid=int(season_dir.get("cid") or 0))
-            snap_names = {i["name"] for i in inner if not i["is_dir"]}
+            # 只比视频文件: 分享里如有附带文件 (.nfo 等) 不计入;
+            # 按 SxxExx 集号比, 不再比文件名前缀 (重命名只换前缀,
+            # 集号不变; 后缀写法差异也不再误判)。任一文件名解析
+            # 不出集号时退回全名精确比 (视频文件 only)。
+            snap_names = {i["name"] for i in inner
+                          if not i["is_dir"] and _is_video(i["name"])}
             files = unit.get("files") or []
             expect_names = {
                 _rename_file_name(f["name"], job["en_title"],
                                   job["show_name"])
                 for f in files}
-        if snap_names != expect_names:
+            snap_eps = {_parse_episode(n) for n in snap_names}
+            expect_eps = {_parse_episode(n) for n in expect_names}
+            if None in snap_eps or None in expect_eps:
+                ok = snap_names == expect_names
+            else:
+                ok = snap_eps == expect_eps
+        if not ok:
             self.client.cancel_share(share_code)
             raise P115Error(
                 "分享回读校验失败: 分享内 %s, 预期 %s"
