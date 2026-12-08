@@ -587,6 +587,27 @@ class ShareEngine:
                     temp_show_dir = self._copy_to_temp(
                         task, job, unit, en_title, tmdbid)
                     self.store.update_job(job_id, temp_path=temp_show_dir)
+            elif not job.get("share_code") and not (
+                    self._season_temp_complete(
+                        temp_show_dir, season_no, unit)):
+                # 按季断点续做同样要核对暂存: 同一部剧各季共用
+                # 同一个暂存剧目录, 后面季的复制/成功清理会删掉
+                # 前面季的暂存内容, temp_path 却还留在作业记录里。
+                # 旧版不核对就跳过复制直接分享: 暂存里装着别的季
+                # 时报「剧目录下未见 Season N」, 目录已被删时报
+                # 「115 路径不存在」(2026-12-06/07 欧美剧 12 个
+                # 作业因此重试必失败)。不齐就清掉重拷; _copy_to_temp
+                # 会先删残留暂存目录。分享已建成的作业不走这里
+                # (只续做推送/清理, 暂存没了也不影响)。
+                self._log("warning",
+                          "按季暂存目录不存在或内容不完整, 重新复制: %s",
+                          temp_show_dir)
+                self.store.update_job(job_id, temp_path="")
+                self._check_stop()
+                self.store.update_job(job_id, status="copying")
+                temp_show_dir = self._copy_to_temp(
+                    task, job, unit, en_title, tmdbid)
+                self.store.update_job(job_id, temp_path=temp_show_dir)
         # 3) 创建分享 + 长期 + 固定码
         if not job.get("share_code"):
             self._check_stop()
@@ -727,6 +748,43 @@ class ShareEngine:
 
     def _temp_show_cid(self, temp_show_dir):
         return self.client.getid(temp_show_dir)
+
+    def _season_temp_complete(self, temp_show_dir, season_no, unit):
+        """按季作业的暂存是否可直接分享: 暂存剧目录存在、含本季
+        Season 目录、且其中视频文件与源文件集号/大小对得上。
+        任一环节对不上 (目录已被删、装的是别的季、文件不齐)
+        返回 False, 调用方清掉 temp_path 重拷。"""
+        files = unit.get("files") or []
+        if not files:
+            return False
+        try:
+            temp_cid = self._temp_show_cid(temp_show_dir)
+            items = self.client.list_dir(temp_cid)
+        except Exception:  # noqa: BLE001
+            return False
+        season = next(
+            (i for i in items
+             if i["is_dir"] and _season_no_of(i["name"]) == season_no),
+            None)
+        if season is None:
+            return False
+        try:
+            current = [i for i in self.client.list_dir(season["cid"])
+                       if not i["is_dir"] and _is_video(i["name"])]
+        except Exception:  # noqa: BLE001
+            return False
+        if len(current) != len(files):
+            return False
+        expect_eps = {_parse_episode(f["name"]) for f in files}
+        current_eps = {_parse_episode(i["name"]) for i in current}
+        if None not in expect_eps and None not in current_eps:
+            if expect_eps != current_eps:
+                return False
+        expect_sizes = sorted(int(f["size"]) for f in files)
+        current_sizes = sorted(int(i["size"]) for i in current)
+        return all(
+            abs(got - exp) <= max(1, exp * 0.002)
+            for exp, got in zip(expect_sizes, current_sizes))
 
     def _reverify(self, task, job, unit):
         """分享前复核: TMDB 仍完结 + 115 源文件仍在且集数一致。
