@@ -14,6 +14,11 @@ v0.7.0 起数据库带 schema 版本 (meta 表 schema_version=2):
   旧表重命名为 *_v1 保留。迁移失败抛错, 不写新版本号,
   不静默跑在半迁移的库上。
 
+v0.7.4 起数据库 schema v3: sync_state 新增 delete_due_at 列
+(移动模式延时删除源文件的到期时刻, NULL = 无待删源); 打开 v2 库
+时先整库备份再加列升级, 数据原样保留; v1 老库仍走只迁 done 的
+迁移, 直接落到 v3 结构。
+
 v0.7.1 起: 「源/目标不存在」类失败改判为删除复制任务与同步记录
 (不再落 excluded, 防 CD2 误报 not found 误杀); 打开数据库时用
 meta 标记一次性清理旧版按该判定落成 excluded 的存量行。
@@ -26,7 +31,7 @@ import threading
 import time
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # v0.7.1 一次性清理的 meta 标记 key: 存量误杀清理只执行一次
 _CLEANUP_NOTEXIST_KEY = "cleanup_notexist_excluded_v071"
@@ -59,9 +64,12 @@ CREATE TABLE IF NOT EXISTS sync_state (
     finished_at   REAL,
     gone_at       REAL,
     last_error    TEXT,
-    cd2_task_key  TEXT
+    cd2_task_key  TEXT,
+    delete_due_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_sync_state_status ON sync_state(status);
+CREATE INDEX IF NOT EXISTS idx_sync_state_delete_due
+    ON sync_state(delete_due_at);
 
 CREATE TABLE IF NOT EXISTS sync_task (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -154,6 +162,9 @@ class SyncStore:
                 "SELECT value FROM meta WHERE key = 'schema_version'"
             ).fetchone()
             version = int(row[0]) if row and row[0] else 0
+            if version == 2:
+                self._migrate_v2_locked(conn)
+                return
             if version != SCHEMA_VERSION:
                 raise RuntimeError(
                     "数据库 schema 版本不受支持: %s (期望 %d), "
@@ -185,6 +196,40 @@ class SyncStore:
             bak.close()
         return bak_path
 
+    def _migrate_v2_locked(self, conn):
+        """v2 升级到 v3: sync_state 加 delete_due_at 列, 数据原样保留。
+
+        先整库备份再加列; 任一步失败抛错且不写新版本号, 备份还在,
+        可恢复。已排队的待删源在 v2 里不存在, 新列全为 NULL,
+        升级前的 done 行保持原有补删行为。
+        """
+        bak_path = self._backup_db_file_locked(conn)
+        columns = {
+            r[1] for r in conn.execute("PRAGMA table_info(sync_state)")
+        }
+        if "delete_due_at" not in columns:
+            conn.execute(
+                "ALTER TABLE sync_state ADD COLUMN delete_due_at REAL")
+        conn.executescript(_SCHEMA)
+        conn.execute(
+            "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+            (str(SCHEMA_VERSION),),
+        )
+        info = {
+            "backup_path": str(bak_path),
+            "from_version": 2,
+            "state_migrated": conn.execute(
+                "SELECT COUNT(*) FROM sync_state").fetchone()[0],
+            "state_dropped": 0, "task_migrated": 0, "task_dropped": 0,
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) "
+            "VALUES ('migration_info', ?)",
+            (json.dumps(info, ensure_ascii=False),),
+        )
+        conn.commit()
+        self.migration_info = info
+
     def _migrate_v1_locked(self, conn, tables):
         """v1 老库升级到 v2: 只迁移同步成功 (done) 的数据。
 
@@ -195,6 +240,7 @@ class SyncStore:
         bak_path = self._backup_db_file_locked(conn)
         info = {
             "backup_path": str(bak_path),
+            "from_version": 1,
             "state_migrated": 0, "state_dropped": 0,
             "task_migrated": 0, "task_dropped": 0,
         }
@@ -303,7 +349,11 @@ class SyncStore:
         return dict(row) if row else None
 
     def upsert_done(self, *, state_key, source_path, source_file_id, size,
-                    check_value, target_path, task_id="", now=None):
+                    check_value, target_path, task_id="", now=None,
+                    delete_due_at=None):
+        """记同步成功。delete_due_at 是移动模式延时删源的到期时刻
+        (完成时刻 + 任务配置的延时分钟数, 由引擎算好传入);
+        None = 无待删源 (非移动模式, 或延时为 0 立即删)。"""
         now = now if now is not None else time.time()
         with self._lock:
             self._conn.execute(
@@ -313,8 +363,8 @@ class SyncStore:
                      file_name, size,
                      check_value, target_path, status, retry_count,
                      first_seen_at, last_seen_at, finished_at, gone_at,
-                     last_error)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'done', 0, ?, ?, ?, NULL, NULL)
+                     last_error, delete_due_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'done', 0, ?, ?, ?, NULL, NULL, ?)
                 ON CONFLICT(state_key) DO UPDATE SET
                     source_path = excluded.source_path,
                     file_name = excluded.file_name,
@@ -327,11 +377,12 @@ class SyncStore:
                     submitted_at = NULL,
                     finished_at = excluded.finished_at,
                     gone_at = NULL,
-                    last_error = NULL
+                    last_error = NULL,
+                    delete_due_at = excluded.delete_due_at
                 """,
                 (state_key, task_id, source_path, source_file_id,
                  file_name_of(source_path), size,
-                 check_value, target_path, now, now, now),
+                 check_value, target_path, now, now, now, delete_due_at),
             )
             self._conn.commit()
 
@@ -368,6 +419,7 @@ class SyncStore:
                     finished_at = NULL,
                     gone_at = NULL,
                     last_error = NULL,
+                    delete_due_at = NULL,
                     cd2_task_key = COALESCE(excluded.cd2_task_key,
                                             sync_state.cd2_task_key)
                 """,
@@ -389,6 +441,46 @@ class SyncStore:
                     (status, task_id),
                 ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_due_deletes(self, now=None):
+        """到期 (含已过期) 的待删源记录: done 且 delete_due_at <= now,
+        按到期时刻升序。轮询每轮扫它驱动延时删源, 不依赖扫描间隔。"""
+        now = now if now is not None else time.time()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM sync_state WHERE status = 'done' "
+                "AND delete_due_at IS NOT NULL AND delete_due_at <= ? "
+                "ORDER BY delete_due_at ASC",
+                (now,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_delete_due_at(self, state_key, delete_due_at):
+        """写/清待删源到期时刻 (删源成功、源已变化或已不存在时清)。"""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sync_state SET delete_due_at = ? "
+                "WHERE state_key = ?",
+                (delete_due_at, state_key),
+            )
+            self._conn.commit()
+
+    def count_pending_deletes(self, task_id=None):
+        """待删源 (已排队未到期或到期未删成) 条数, 给前端展示。"""
+        with self._lock:
+            if task_id is None:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM sync_state "
+                    "WHERE status = 'done' AND delete_due_at IS NOT NULL"
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM sync_state "
+                    "WHERE status = 'done' AND delete_due_at IS NOT NULL "
+                    "AND task_id = ?",
+                    (task_id,),
+                ).fetchone()
+        return int(row[0] or 0)
 
     def delete_state(self, state_key):
         with self._lock:
@@ -414,7 +506,8 @@ class SyncStore:
         now = now if now is not None else time.time()
         with self._lock:
             self._conn.execute(
-                "UPDATE sync_state SET status = 'excluded', last_seen_at = ? "
+                "UPDATE sync_state SET status = 'excluded', "
+                "last_seen_at = ?, delete_due_at = NULL "
                 "WHERE state_key = ?",
                 (now, state_key),
             )
@@ -488,7 +581,8 @@ class SyncStore:
                     file_name = excluded.file_name,
                     retry_count = sync_state.retry_count + 1,
                     last_seen_at = excluded.last_seen_at,
-                    last_error = excluded.last_error
+                    last_error = excluded.last_error,
+                    delete_due_at = NULL
                 """,
                 (state_key, task_id, source_path, source_file_id,
                  file_name_of(source_path), size,
@@ -535,7 +629,8 @@ class SyncStore:
             missing = [r[0] for r in rows if r[0] not in seen_keys]
             for key in missing:
                 self._conn.execute(
-                    "UPDATE sync_state SET status = 'source_gone', gone_at = ? "
+                    "UPDATE sync_state SET status = 'source_gone', "
+                    "gone_at = ?, delete_due_at = NULL "
                     "WHERE state_key = ?",
                     (now, key),
                 )

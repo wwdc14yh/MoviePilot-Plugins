@@ -5,7 +5,8 @@
 - sync   同步: 增量复制, 源端变化重新复制, 源端消失按宽限期处理状态
 - backup 备份: 只增不减, 源文件变化时目标保留旧版 (强制改名复制新版),
          源端消失不动目标
-- move   移动: 复制并校验完成后删除源文件 (可选清理空目录)
+- move   移动: 复制并校验完成后删除源文件 (可选清理空目录;
+         可配延时删除: 校验成功后等 move_delete_delay_minutes 分钟再删源)
 
 注: v0.6.2 起不再做旧单任务配置迁移, tasks 为空就是没有任务。
 """
@@ -60,6 +61,7 @@ _TASK_FIELDS = (
     "max_concurrent_sync",
     "interval_minutes",
     "allowed_suffixes",
+    "move_delete_delay_minutes",
 )
 
 
@@ -98,6 +100,10 @@ class SyncTask:
     interval_minutes: int = 30  # 本任务的扫描间隔 (分钟, 独立调度)
     allowed_suffixes: str = ""  # 仅同步的后缀名, 逗号隔开 (如 mkv,mp4);
     # 空 = 不限制, 同步所有后缀; 点可写可不写, 不区分大小写
+    move_delete_delay_minutes: int = 0  # 仅 move 模式: 复制校验成功后
+    # 延时多少分钟再删除源文件; 0 = 立即删除 (默认, 与旧行为一致)。
+    # 到期时刻在复制完成时按当时配置定死并落库, 改配置只影响之后
+    # 完成的文件, 已排队的待删源不提前也不推迟。
 
     def allowed_suffix_set(self):
         return parse_allowed_suffixes(self.allowed_suffixes)
@@ -135,6 +141,13 @@ class SyncTask:
             task.interval_minutes = 30
         if task.interval_minutes < 1:
             task.interval_minutes = 1
+        try:
+            task.move_delete_delay_minutes = int(
+                task.move_delete_delay_minutes or 0)
+        except (TypeError, ValueError):
+            task.move_delete_delay_minutes = 0
+        if task.move_delete_delay_minutes < 0:
+            task.move_delete_delay_minutes = 0
         if not task.id:
             task.id = uuid.uuid4().hex[:12]
         if task.mode not in TASK_MODES:

@@ -85,7 +85,7 @@ class CloudDrive2Sync(_PluginBase):
     plugin_name = "CloudDrive2 网盘增量同步"
     plugin_desc = "基于 CloudDrive2 gRPC API 的 A 网盘到 B 网盘增量同步, 异步复制跨轮校验, 不走本地中转。"
     plugin_icon = "CloudDrive2.png"
-    plugin_version = "0.7.3"
+    plugin_version = "0.7.4"
     plugin_author = "Hu"
     author_url = ""
     plugin_config_prefix = "clouddrive2sync_"
@@ -108,9 +108,17 @@ class CloudDrive2Sync(_PluginBase):
         db_path = self.get_data_path() / "clouddrive2sync.db"
         self._store = SyncStore(db_path)
         migration = getattr(self._store, "migration_info", None)
-        if migration:
+        if migration and migration.get("from_version") == 2:
             logger.info(
-                "[CloudDrive2Sync] 数据库已升级到 schema v2 (仅迁移同步"
+                "[CloudDrive2Sync] 数据库已升级到 schema v3 "
+                "(sync_state 新增 delete_due_at 列, 移动模式延时删源用), "
+                "已有记录 %d 条原样保留, 升级前备份在 %s",
+                migration.get("state_migrated", 0),
+                migration.get("backup_path", ""),
+            )
+        elif migration:
+            logger.info(
+                "[CloudDrive2Sync] 数据库已升级到 schema v3 (仅迁移同步"
                 "成功的数据): 同步记录迁移 %d 条/丢弃 %d 条, 面板历史迁移 "
                 "%d 条/丢弃 %d 条, 迁移前备份在 %s, 旧表保留为 *_v1",
                 migration.get("state_migrated", 0),
@@ -437,6 +445,13 @@ class CloudDrive2Sync(_PluginBase):
                         "max_concurrent_sync": task.max_concurrent_sync,
                         "interval_minutes": task.interval_minutes,
                         "allowed_suffixes": task.allowed_suffixes,
+                        "move_delete_delay_minutes": (
+                            task.move_delete_delay_minutes),
+                        "pending_delete": (
+                            self._store.count_pending_deletes(task.id)
+                            if self._store
+                            else 0
+                        ),
                         "states": (
                             self._store.count_states(task.id)
                             if self._store
@@ -545,7 +560,8 @@ class CloudDrive2Sync(_PluginBase):
                       delete_empty_dirs: bool = False,
                       max_concurrent_sync: int = 1,
                       interval_minutes: int = 30,
-                      allowed_suffixes: str = ""):
+                      allowed_suffixes: str = "",
+                      move_delete_delay_minutes: int = 0):
         """新建任务 (无 id 或 id 不存在) 或更新已有任务 (id 命中)。
 
         参数必须是显式标量: 宿主把插件 API 注册为 FastAPI 路由,
@@ -560,6 +576,7 @@ class CloudDrive2Sync(_PluginBase):
             "max_concurrent_sync": max_concurrent_sync,
             "interval_minutes": interval_minutes,
             "allowed_suffixes": allowed_suffixes,
+            "move_delete_delay_minutes": move_delete_delay_minutes,
         }
         if self._config is None:
             return {"ok": False, "error": "插件未初始化"}

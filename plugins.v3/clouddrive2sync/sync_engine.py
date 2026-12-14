@@ -5,7 +5,11 @@
 - backup 备份: 只增不减; 源文件变化时目标保留旧版 (强制 Rename 再复制一份),
          源端消失不处理目标, 也不标记 gone
 - move   移动: 复制 + CopyTask 完成确认后才 DeleteFile 删源,
-         删除失败保留状态, 下一轮重试删源; 可选清理源端空目录
+         删除失败保留状态, 下一轮重试删源; 可选清理源端空目录;
+         任务可配延时删除 (move_delete_delay_minutes, 默认 0 立即删):
+         校验成功时把到期时刻落库 (delete_due_at), 轮询到期后核对
+         源未变化才删, 重启不丢、不提前删; 改配置只影响之后完成的
+         文件, 已排队的到期时刻不变
 
 CD2 的 CopyFile 是异步操作: 返回 success 只代表复制任务已提交,
 完成判定以官方 GetCopyTasks 的 CopyTask 状态为准 (Completed 且
@@ -375,9 +379,26 @@ class SyncEngine:
 
     # ---------- 对账结果落地 ----------
 
+    @staticmethod
+    def _move_delete_delay_minutes(task):
+        try:
+            delay = int(getattr(task, "move_delete_delay_minutes", 0) or 0)
+        except (TypeError, ValueError):
+            delay = 0
+        return delay if delay > 0 else 0
+
     def _apply_done(self, task, state, tsum, remove_keys, matched):
-        """远端已完成: 记成功, 移动模式删源, 并登记待清理的 CD2 任务。"""
+        """远端已完成: 记成功, 移动模式删源, 并登记待清理的 CD2 任务。
+
+        移动模式配了延时删除 (move_delete_delay_minutes > 0) 时不
+        立即删源: 到期时刻 = 完成时刻 + 延时, 随 done 行一起落库
+        (delete_due_at), 由轮询到期驱动删除; 到期时刻按完成时的
+        配置定死, 之后改配置只影响新完成的文件。
+        """
         self._stalled.pop(state["state_key"], None)
+        delay = (self._move_delete_delay_minutes(task)
+                 if task.mode == "move" else 0)
+        delete_due_at = time.time() + delay * 60 if delay > 0 else None
         self.store.upsert_done(
             state_key=state["state_key"],
             task_id=task.id,
@@ -386,6 +407,7 @@ class SyncEngine:
             size=int(state.get("size") or 0),
             check_value=state.get("check_value") or "",
             target_path=state["target_path"],
+            delete_due_at=delete_due_at,
         )
         self.store.finish_open_task(state["source_path"], "done",
                                     task_id=task.id)
@@ -395,7 +417,14 @@ class SyncEngine:
             remove_keys.append(
                 "%s:%s" % (matched.source_path, matched.dest_path))
         if task.mode == "move":
-            if self._delete_source(task, state):
+            if delay > 0:
+                self._log(
+                    "移动模式延时删源已排队: %s 将于 %s 后删除 (延时 %d 分钟)"
+                    % (state["source_path"],
+                       time.strftime("%Y-%m-%d %H:%M:%S",
+                                     time.localtime(delete_due_at)),
+                       delay))
+            elif self._delete_source(task, state):
                 tsum.moved += 1
 
     def _delete_cd2_task(self, source_path, dest_dir_or_path):
@@ -630,6 +659,87 @@ class SyncEngine:
                 return
             parent, _ = parent_and_name(parent)
 
+    def _process_due_deletes(self, tasks_by_id, tsum_of=None):
+        """处理到期的延时删源 (移动模式): 轮询每轮调用, 不依赖任务
+        扫描间隔, 也不依赖 CD2 复制任务列表是否拉得到 (复制早已
+        校验完成, 删源只看本地记录与源文件现状)。
+
+        安全护栏: 删除前实查源文件与记录是否一致 (大小/校验值能比
+        则比)。源已变化 -> 不删、清待删标记, 交给下轮扫描按新版
+        重新复制; 源已不存在 -> 视为已删, 清标记; 查不准 -> 保留
+        标记下轮重试, 绝不盲删。不查目标文件: 目标可能已被
+        MoviePilot 整理移走, 查不到不阻止删源 (同 _verify_state)。
+        删失败保留标记, 下轮轮询重试; 删成功清标记, done 行保留,
+        空目录清理在实际删除后做 (见 _delete_source)。
+        任务已被删/已改非移动模式的待删标记直接清掉不删源;
+        任务停用期间暂停删除, 重新启用后继续。
+        """
+        now = time.time()
+        for state in self.store.list_due_deletes(now):
+            task = tasks_by_id.get(state.get("task_id") or "")
+            source_path = state["source_path"]
+            if task is None or task.mode != "move":
+                self.store.set_delete_due_at(state["state_key"], None)
+                self._log("待删源已取消 (任务不存在或已非移动模式), "
+                          "不删源: " + source_path)
+                continue
+            if not task.enabled:
+                continue
+            verdict = self._due_delete_source_verdict(state)
+            if verdict == "changed":
+                self.store.set_delete_due_at(state["state_key"], None)
+                self._log("延时删源取消: 源文件已变化, 不删源, "
+                          "等下轮扫描按新版处理: " + source_path)
+                continue
+            if verdict == "gone":
+                self.store.set_delete_due_at(state["state_key"], None)
+                self._log("延时删源: 源文件已不存在, 视为已删: "
+                          + source_path)
+                continue
+            if verdict == "unknown":
+                self._log("延时删源暂缓: 源文件现状查不准, 下轮重试: "
+                          + source_path)
+                continue
+            if self._delete_source(task, state):
+                self.store.set_delete_due_at(state["state_key"], None)
+                if tsum_of is not None:
+                    tsum_of(task).moved += 1
+                self._log("延时删源完成: " + source_path)
+            # 删失败: _delete_source 已记日志, 保留标记下轮重试
+
+    def _due_delete_source_verdict(self, state):
+        """到期删源前核对源文件: same / changed / gone / unknown。
+
+        用 find_file_by_path 实查; 客户端没有该方法时退回列父目录
+        只判存在性 (大小/校验值比不了就不比)。find 查不到时再列
+        父目录交叉确认: 确认不在才算 gone, 还在或列不出都算
+        unknown (CD2 的 not found 有误报前科, 见 v0.7.1)。
+        """
+        source_path = state["source_path"]
+        finder = getattr(self.client, "find_file_by_path", None)
+        found = None
+        if finder is not None:
+            try:
+                found = finder(source_path)
+            except Exception:
+                found = None
+        if found is None:
+            exists = self._path_exists(source_path)
+            if exists is False:
+                return "gone"
+            if finder is None and exists is True:
+                return "same"
+            return "unknown"
+        if getattr(found, "is_directory", False):
+            return "changed"
+        if int(getattr(found, "size", 0) or 0) != int(state.get("size") or 0):
+            return "changed"
+        state_check = state.get("check_value") or ""
+        found_check = getattr(found, "check_value", "") or ""
+        if state_check and found_check and state_check != found_check:
+            return "changed"
+        return "same"
+
     # ---------- 轮询对账 (后台服务, 间隔读全局配置) ----------
 
     def poll_copy_tasks(self):
@@ -644,6 +754,8 @@ class SyncEngine:
         - 远端查不到该任务且已过 10 分钟宽限: 删同步项, 等下次扫描
         - 进行中: 不处理, 等下一轮轮询
         - 数据库里的失败记录若远端其实已完成, 修正为已同步
+        - 移动模式延时删源到期 (delete_due_at <= now): 核对源未
+          变化后删源, 与复制任务对账互不依赖, 每轮都扫
         - GetCopyTasks 拉取失败: 不做任何删除, 累计连续失败次数并
           经 /status 暴露; 连续 3 个周期失败后按库存路径删双侧记录
         对账后按每任务并发上限从内存待提交队列补齐在传数; 队列空
@@ -696,12 +808,27 @@ class SyncEngine:
 
     def _poll_locked(self):
         tasks_by_id = {t.id: t for t in self.config.tasks}
+        tsums = {}
+
+        def _tsum(task):
+            if task.id not in tsums:
+                tsums[task.id] = TaskSummary(
+                    task_id=task.id, name=task.name, mode=task.mode)
+            return tsums[task.id]
+
+        # 延时删源到期处理先行: 不依赖复制任务列表, 即使本轮没有
+        # 同步中/失败项、或 GetCopyTasks 拉取失败, 到期删源照常驱动
+        self._process_due_deletes(tasks_by_id, _tsum)
         copying = self.store.list_states_by_status("copying")
         failed_states = self.store.list_states_by_status("failed")
         queue_pending = any(
             self._pending_queue.get(t.id) for t in self.config.tasks)
         if not copying and not failed_states and not queue_pending:
-            return {}
+            return {
+                tid: {"verified": t.verified, "failed": t.failed,
+                      "pending": t.pending, "moved": t.moved}
+                for tid, t in tsums.items()
+            }
         cd2_tasks, fetch_error = self._fetch_copy_tasks()
         if cd2_tasks is None:
             if fetch_error:
@@ -722,14 +849,6 @@ class SyncEngine:
                     self._debug("GetAllTasksCount: %s" % (counter(),))
                 except Exception:
                     pass
-        tsums = {}
-
-        def _tsum(task):
-            if task.id not in tsums:
-                tsums[task.id] = TaskSummary(
-                    task_id=task.id, name=task.name, mode=task.mode)
-            return tsums[task.id]
-
         remove_keys = []
         timeout_secs = max(
             1, int(self.config.pending_timeout_hours)) * 3600
@@ -795,7 +914,7 @@ class SyncEngine:
         return {
             tid: {
                 "verified": t.verified, "failed": t.failed,
-                "pending": t.pending,
+                "pending": t.pending, "moved": t.moved,
             }
             for tid, t in tsums.items()
         }
@@ -923,10 +1042,20 @@ class SyncEngine:
                 # 目标可能已被 MoviePilot 整理移走, 查不到不等于没同步,
                 # 据此重传会陷入 "复制 -> 被移走 -> 再复制" 的死循环。
                 if task.mode == "move":
-                    # 目标早已就位但上次删源失败: 只补删源, 不重新复制
+                    # 延时删源未到期: 只跳过, 绝不提前删 (到期由轮询
+                    # 驱动, 扫描到时也可删); delete_due_at 为空是
+                    # 升级前老数据或立即删失败, 保持原有补删行为
+                    delete_due_at = state.get("delete_due_at")
+                    if delete_due_at and float(delete_due_at) > time.time():
+                        tsum.skipped += 1
+                        continue
+                    # 目标早已就位但上次删源失败/延时已到期:
+                    # 只补删源, 不重新复制
                     state_like = dict(state)
                     state_like["state_key"] = key
                     if self._delete_source(task, state_like):
+                        if delete_due_at:
+                            self.store.set_delete_due_at(key, None)
                         tsum.moved += 1
                     continue
                 self.store.touch_seen(key)
