@@ -57,6 +57,12 @@ _EARLY_SCAN_MIN_INTERVAL = 300
 # uploaded_bytes/uploaded_files 无进展就按失败处理 (v0.7.0 需求 4,
 # 两京十五日 S01E05 那种 "已扫描但文件已失败" 的情况)
 _NO_PROGRESS_POLLS = 2
+# 引擎锁被占超过多少秒时, 跳过的一方打一条明确告警 (v0.7.5):
+# 2026-12-19 对账卡「同步中」两天, 宿主日志每轮只报 Poll
+# 「正在运行」, 插件侧没有任何日志能区分是真挂死还是宿主状态卡住
+_LOCK_HELD_WARN_SECONDS = 120
+# 上述告警的节流间隔 (秒): 轮询默认 10 秒一轮, 不节流会刷屏
+_LOCK_WARN_INTERVAL = 300
 
 
 @dataclass
@@ -101,6 +107,15 @@ class SyncEngine:
         self.config = config
         self.logger = logger
         self._lock = threading.Lock()
+        # 锁持有者可见性 (v0.7.5): 谁持锁 (poll/scan/topup-scan)
+        # 与起始时刻, 跳过时据此判断是否告警; 上次告警时刻做节流
+        self._lock_owner = ""
+        self._lock_since = 0.0
+        self._lock_warn_at = 0.0
+        # 补齐扫描后台线程 (v0.7.5): 同一时间只允许一个在跑
+        self._topup_guard = threading.Lock()
+        self._topup_scan_running = False
+        self._topup_thread = None
         self._stopped = False
         self._last_cleanup = 0.0
         self._target_cache = {}
@@ -141,6 +156,35 @@ class SyncEngine:
     def _debug(self, msg):
         if getattr(self.config, "debug_logging", False):
             self._log("[详细] " + msg)
+
+    # ---------- 引擎锁 (poll/scan/topup-scan 互斥) ----------
+
+    def _acquire_engine_lock(self, owner, blocking=False, warn=True):
+        """拿引擎锁并记录持有者; 非阻塞拿不到时按占用时长告警。
+
+        占用超过 _LOCK_HELD_WARN_SECONDS 才打日志, 且每
+        _LOCK_WARN_INTERVAL 秒最多一条, 避免轮询每 10 秒刷屏。
+        """
+        if self._lock.acquire(blocking=blocking):
+            self._lock_owner = owner
+            self._lock_since = time.time()
+            return True
+        now = time.time()
+        held = now - self._lock_since if self._lock_since else 0.0
+        if (warn and held >= _LOCK_HELD_WARN_SECONDS
+                and now - self._lock_warn_at >= _LOCK_WARN_INTERVAL):
+            self._lock_warn_at = now
+            self._log(
+                "%s 跳过: 引擎锁被 %s 占用已 %d 秒 (阈值 %d 秒), "
+                "对账/扫描可能卡住, 若持续出现请重启 MoviePilot"
+                % (owner, self._lock_owner or "未知持有者",
+                   int(held), _LOCK_HELD_WARN_SECONDS))
+        return False
+
+    def _release_engine_lock(self):
+        self._lock_owner = ""
+        self._lock_since = 0.0
+        self._lock.release()
 
     def _walk_source(self, root):
         """遍历源目录, 返回 (文件列表, 是否完整)。
@@ -763,12 +807,32 @@ class SyncEngine:
         轮询间隔由全局配置 copy_poll_interval_seconds 控制 (宿主
         get_service 注册), 本方法只负责一轮对账。
         """
-        if not self._lock.acquire(blocking=False):
+        if not self._acquire_engine_lock("轮询对账(poll)"):
             return {"skipped": True}
+        started = time.time()
+        self._debug("轮询对账开始")
+        result = None
         try:
-            return self._poll_locked()
+            result = self._poll_locked()
+            return result
         finally:
-            self._lock.release()
+            # debug 级起止日志 (v0.7.5): 下次卡住时能从日志区分
+            # 「poll 没跑」还是「跑了没结算」; 默认不开详细日志不刷屏
+            counts = {"verified": 0, "failed": 0,
+                      "pending": 0, "moved": 0}
+            if isinstance(result, dict):
+                for value in result.values():
+                    if isinstance(value, dict):
+                        for key in counts:
+                            counts[key] += int(value.get(key) or 0)
+            self._debug(
+                "轮询对账结束: 耗时 %.1f 秒, 结算 %d, 失败 %d, "
+                "进行中 %d, 移动删源 %d%s"
+                % (time.time() - started, counts["verified"],
+                   counts["failed"], counts["pending"], counts["moved"],
+                   " (本轮拉取失败)" if isinstance(result, dict)
+                   and result.get("poll_failed") else ""))
+            self._release_engine_lock()
 
     def _handle_poll_fetch_error(self, error_text, copying, tasks_by_id):
         """GetCopyTasks 本轮重试后仍失败: 累计连续失败次数;
@@ -919,10 +983,55 @@ class SyncEngine:
             for tid, t in tsums.items()
         }
 
+    def _schedule_topup_scan(self, tasks):
+        """把补齐扫描放到后台守护线程 (v0.7.5), poll 立即返回。
+
+        同一时间只允许一个补齐扫描在跑 (防重入), 已有在跑时
+        返回 False 且不消耗调用方的节流额度。扫描线程仍要拿
+        引擎锁 (与 poll/定时扫描互斥, 保护共享缓存与状态),
+        poll 本轮释放锁后它才真正开跑。
+        """
+        with self._topup_guard:
+            if self._topup_scan_running:
+                return False
+            self._topup_scan_running = True
+            thread = threading.Thread(
+                target=self._topup_scan_worker, args=(list(tasks),),
+                name="CloudDrive2Sync-TopUpScan", daemon=True)
+            self._topup_thread = thread
+        thread.start()
+        return True
+
+    def _topup_scan_worker(self, tasks):
+        try:
+            # 阻塞等锁: poll 本轮对账先结束, 本扫描随后开跑;
+            # 等待期间若插件停止则放弃, 不拖住关闭
+            while not self._acquire_engine_lock("补齐扫描(topup-scan)",
+                                                warn=False):
+                if self._stopped:
+                    return
+                time.sleep(0.5)
+            try:
+                for task in tasks:
+                    if self._stopped:
+                        break
+                    try:
+                        self._run_task(task)
+                    except Exception as exc:
+                        self._log("轮询提前扫描异常 [%s]: %s"
+                                  % (task.name, exc))
+            finally:
+                self._release_engine_lock()
+        finally:
+            with self._topup_guard:
+                self._topup_scan_running = False
+
     def _top_up(self):
         """轮询补齐 (需求 3): 对账后每个启用任务的在传数低于并发
         上限时, 先从内存待提交队列直接补交; 队列空仍有名额时,
-        节流 (距上次扫描 <5 分钟不触发) 提前跑一轮扫描补齐。"""
+        节流 (距上次扫描 <5 分钟不触发) 提前扫描补齐。提前扫描
+        走后台线程 (v0.7.5), 不再堵住 poll 本轮返回。"""
+        early_scan_tasks = []
         for task in self.config.tasks:
             if not task.enabled:
                 continue
@@ -948,13 +1057,19 @@ class SyncEngine:
             last_scan = self._last_scan_at.get(task.id, 0.0)
             if time.time() - last_scan < _EARLY_SCAN_MIN_INTERVAL:
                 continue
-            self._last_scan_at[task.id] = time.time()
-            self._target_cache = {}
-            self._ensured_dirs = set()
-            try:
-                self._run_task(task)
-            except Exception as exc:
-                self._log("轮询提前扫描异常 [%s]: %s" % (task.name, exc))
+            early_scan_tasks.append(task)
+        if early_scan_tasks:
+            if self._schedule_topup_scan(early_scan_tasks):
+                # 已排上后台扫描才记扫描时刻 (节流语义不变);
+                # 已有补齐扫描在跑时不记, 下轮轮询再试
+                now = time.time()
+                for task in early_scan_tasks:
+                    self._last_scan_at[task.id] = now
+                self._debug("轮询补齐: 提前扫描已转后台 (%s)"
+                            % ", ".join(t.name
+                                        for t in early_scan_tasks))
+            else:
+                self._debug("轮询补齐: 已有补齐扫描在跑, 本轮不重复触发")
 
     def settle_only(self):
         """页面打开/刷新时的快速对账: 与后台轮询同一套逻辑。"""
@@ -1119,13 +1234,16 @@ class SyncEngine:
     # ---------- 主流程 ----------
 
     def run_once(self, task_id=None):
-        if not self._lock.acquire(blocking=False):
-            self._log("上一轮还在运行, 跳过本轮")
+        if not self._acquire_engine_lock("扫描(scan)"):
+            held = (time.time() - self._lock_since
+                    if self._lock_since else 0.0)
+            self._log("上一轮还在运行, 跳过本轮 (锁被 %s 占用 %d 秒)"
+                      % (self._lock_owner or "未知持有者", int(held)))
             return SyncSummary(skipped_run=True)
         try:
             return self._run_all_locked(task_id)
         finally:
-            self._lock.release()
+            self._release_engine_lock()
 
     def request_stop(self):
         """插件重初始化/停止时调用: 当前任务收尾后本轮提前结束。"""
