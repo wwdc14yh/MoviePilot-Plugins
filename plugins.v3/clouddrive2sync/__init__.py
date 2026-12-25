@@ -85,7 +85,7 @@ class CloudDrive2Sync(_PluginBase):
     plugin_name = "CloudDrive2 网盘增量同步"
     plugin_desc = "基于 CloudDrive2 gRPC API 的 A 网盘到 B 网盘增量同步, 异步复制跨轮校验, 不走本地中转。"
     plugin_icon = "CloudDrive2.png"
-    plugin_version = "0.7.5"
+    plugin_version = "0.7.6"
     plugin_author = "Hu"
     author_url = ""
     plugin_config_prefix = "clouddrive2sync_"
@@ -370,6 +370,13 @@ class CloudDrive2Sync(_PluginBase):
                 "summary": "重试某个失败文件 (清记录并重跑所属任务)",
             },
             {
+                "path": "/retry_all_failed",
+                "endpoint": self.api_retry_all_failed,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "一键重试全部失败文件 (清失败记录并重跑涉及的任务)",
+            },
+            {
                 "path": "/delete_file",
                 "endpoint": self.api_delete_file,
                 "methods": ["POST"],
@@ -511,6 +518,23 @@ class CloudDrive2Sync(_PluginBase):
             target=self.run_sync, kwargs={"task_id": task_id}, daemon=True
         ).start()
         return {"ok": True, "task_id": task_id}
+
+    def api_retry_all_failed(self, task_id: str = ""):
+        """一键全部重试: 批量删失败状态行, 异步重跑涉及的任务。
+
+        task_id 给定只重试该任务的失败文件, 不传重试全部任务的。
+        语义与单文件重试一致 (删记录后靠重跑重新排队), 每个涉及的
+        任务只起一个线程跑一次。无失败项返回 ok 且 count=0。
+        """
+        if self._store is None:
+            return {"ok": False, "error": "插件未初始化", "count": 0,
+                    "task_ids": []}
+        count, task_ids = self._store.delete_failed_states(task_id or None)
+        for tid in task_ids:
+            threading.Thread(
+                target=self.run_sync, kwargs={"task_id": tid}, daemon=True
+            ).start()
+        return {"ok": True, "count": count, "task_ids": task_ids}
 
     def api_delete_file(self, state_key: str = ""):
         """删除文件: 删目标端副本 + 标记 excluded (该任务不再同步它)。

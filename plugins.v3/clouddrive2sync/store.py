@@ -489,6 +489,38 @@ class SyncStore:
             )
             self._conn.commit()
 
+    def delete_failed_states(self, task_id=None):
+        """批量删除失败状态行 (一键全部重试用), 单事务。
+
+        task_id 给定只删该任务的, 不传删全部任务的。只动 status='failed'
+        的行, done/copying/excluded/source_gone 不受影响。返回
+        (删除条数, 涉及的 task_id 列表), task_id 列表去重并保持稳定顺序,
+        NULL task_id (旧数据) 以 None 保留在列表中。
+        """
+        with self._lock:
+            if task_id is None:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT task_id FROM sync_state "
+                    "WHERE status = 'failed'"
+                ).fetchall()
+                cur = self._conn.execute(
+                    "DELETE FROM sync_state WHERE status = 'failed'"
+                )
+            else:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT task_id FROM sync_state "
+                    "WHERE status = 'failed' AND task_id = ?",
+                    (task_id,),
+                ).fetchall()
+                cur = self._conn.execute(
+                    "DELETE FROM sync_state "
+                    "WHERE status = 'failed' AND task_id = ?",
+                    (task_id,),
+                )
+            self._conn.commit()
+        task_ids = sorted({r[0] for r in rows}, key=lambda v: (v is None, v or ""))
+        return int(cur.rowcount or 0), task_ids
+
     def mark_copying(self, state_key, now=None):
         """把状态打回 copying 并刷新提交时间 (RestartCopyTask 成功后用)。"""
         now = now if now is not None else time.time()
