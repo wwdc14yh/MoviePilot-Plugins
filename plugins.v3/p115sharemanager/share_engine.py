@@ -41,6 +41,36 @@ CJK_RE = re.compile(r"[\u2e80-\u9fff]")
 TEMP_DELETE_DELAY_SECONDS = 60
 # 复制落地等待上限
 COPY_WAIT_TIMEOUT = 600
+# 失败重试队列 (v0.1.19): 创建分享等步骤失败后不立即在每轮扫描
+# 里反复重试, 而是排入队列等下次重试时间到, 由既有扫描调度触发。
+# 普通失败 6 小时后重试; 115 分享限制类失败隔天 (24 小时) 重试。
+RETRY_DELAY_SECONDS = 6 * 3600
+RESTRICTED_RETRY_DELAY_SECONDS = 24 * 3600
+# 分享限制类错误关键词。115 未公开分享限制的确切 errno (现有代码
+# 只见过 4100013/4100016 空文件夹、990019 删除忙), 故按错误信息
+# 关键词匹配: 限流/被限制分享/分享次数超限/操作频繁/风控等。
+_SHARE_RESTRICTED_KEYWORDS = (
+    "限制分享", "分享限制", "被限制", "禁止分享", "不允许分享",
+    "分享次数", "次数超限", "超过上限", "限流", "操作频繁",
+    "操作太频繁", "请求频繁", "风控", "账号异常", "暂时无法分享",
+    "rate limit", "too many", "too frequent",
+)
+
+
+def classify_share_error(error):
+    """失败分类 -> (是否分享限制类, 重试间隔秒, 原因标签)。
+
+    限制类 (被限制分享/限流/次数超限等) 隔天重试, 其余 6 小时。
+    注意 4100016「不允许分享空文件夹」是内容问题不是账号限制,
+    须先排除, 否则会白等一天。"""
+    text = str(error or "")
+    if "空文件夹" in text or "4100016" in text:
+        return False, RETRY_DELAY_SECONDS, "普通失败, 6 小时后重试"
+    low = text.lower()
+    if any(k in low for k in _SHARE_RESTRICTED_KEYWORDS):
+        return (True, RESTRICTED_RETRY_DELAY_SECONDS,
+                "115 分享限制, 隔天重试")
+    return False, RETRY_DELAY_SECONDS, "普通失败, 6 小时后重试"
 
 
 def _season_no_of(name):
@@ -379,8 +409,20 @@ class ShareEngine:
             self._share_job(task, job, unit, en_title, tmdbid,
                             poster_url, summary)
             return
-        if job["status"] == "failed" and job.get("share_code"):
-            # 分享已建但推送/清理失败 -> 续做
+        if job["status"] == "failed":
+            # 失败重试队列: 未到 next_retry_at 不重试 (手动重试/
+            # 立即分享不受此限), 到期由本轮扫描触发续做。
+            next_retry = job.get("next_retry_at") or 0
+            if next_retry > now:
+                self._log("info", "%s (季 %s) 在失败重试队列中: %s, "
+                          "%s 后重试",
+                          job.get("show_name"), job["season_number"],
+                          job.get("retry_reason") or "等待重试",
+                          time.strftime("%Y-%m-%d %H:%M",
+                                        time.localtime(next_retry)))
+                return
+            self._log("info", "%s (季 %s) 失败重试到期, 开始重试",
+                      job.get("show_name"), job["season_number"])
             self._share_job(task, job, unit, en_title, tmdbid,
                             poster_url, summary)
             return
@@ -451,6 +493,7 @@ class ShareEngine:
         if job["status"] in ("copying", "sharing"):
             return {"ok": False, "error": "正在分享中, 请稍后再试"}
         self.store.update_job(job["id"], last_error="",
+                              next_retry_at=0, retry_reason="",
                               retry_count=job.get("retry_count", 0) + 1)
         return self.share_now(job_id, skip_delay=True)
 
@@ -507,18 +550,28 @@ class ShareEngine:
             if summary is not None:
                 summary["failed"] = summary.get("failed", 0) + 1
             return
+        _restricted, delay, reason = classify_share_error(error)
+        next_retry = time.time() + delay
         try:
             self.store.update_job(
                 job_id, status="failed", last_error=error,
+                next_retry_at=next_retry, retry_reason=reason,
                 retry_count=job.get("retry_count", 0) + 1)
-            self.store.add_history(job_id, job["task_id"], "failed", error)
+            self.store.add_history(
+                job_id, job["task_id"], "failed",
+                "%s (已入重试队列: %s, %s 重试)" % (
+                    error, reason,
+                    time.strftime("%Y-%m-%d %H:%M",
+                                  time.localtime(next_retry))))
         except Exception as exc:  # noqa: BLE001
             self._log("error", "作业 %s 记失败时写库失败 (原错误: %s; "
                       "写库错误: %s)", job.get("show_name"), error, exc)
         if summary is not None:
             summary["failed"] = summary.get("failed", 0) + 1
-        self._log("error", "作业 %s 分享失败: %s",
-                  job.get("show_name"), error)
+        self._log("error", "作业 %s 分享失败: %s (已入重试队列: %s, "
+                  "%s 重试)", job.get("show_name"), error, reason,
+                  time.strftime("%Y-%m-%d %H:%M",
+                                time.localtime(next_retry)))
 
     def _check_stop(self):
         """收到停止信号 (插件重载/保存设置/禁用) 时立即抛错退出,
@@ -650,7 +703,8 @@ class ShareEngine:
                       job.get("show_name"))
             deleted_at = 0
         self.store.update_job(job_id, status="done",
-                              deleted_at=deleted_at, last_error="")
+                              deleted_at=deleted_at, last_error="",
+                              next_retry_at=0, retry_reason="")
         self.store.add_history(job_id, task.id, "done",
                                job.get("share_url") or "")
         if summary is not None:

@@ -78,28 +78,32 @@ const _hoisted_40 = {
 };
 const _hoisted_41 = {
   key: 3,
-  class: "text-caption text-medium-emphasis mt-1"
+  class: "text-caption text-warning mt-1"
 };
 const _hoisted_42 = {
+  key: 4,
+  class: "text-caption text-medium-emphasis mt-1"
+};
+const _hoisted_43 = {
   key: 0,
   class: "text-medium-emphasis pa-4"
 };
-const _hoisted_43 = { class: "p115-pager" };
-const _hoisted_44 = { class: "text-caption text-medium-emphasis" };
-const _hoisted_45 = {
+const _hoisted_44 = { class: "p115-pager" };
+const _hoisted_45 = { class: "text-caption text-medium-emphasis" };
+const _hoisted_46 = {
   key: 0,
   class: "text-caption text-medium-emphasis ml-2"
 };
-const _hoisted_46 = { class: "p115-table-wrap" };
-const _hoisted_47 = { class: "p115-path" };
-const _hoisted_48 = {
+const _hoisted_47 = { class: "p115-table-wrap" };
+const _hoisted_48 = { class: "p115-path" };
+const _hoisted_49 = {
   key: 1,
   class: "text-medium-emphasis pa-4"
 };
-const _hoisted_49 = { class: "p115-pager" };
-const _hoisted_50 = { class: "text-caption text-medium-emphasis" };
+const _hoisted_50 = { class: "p115-pager" };
 const _hoisted_51 = { class: "text-caption text-medium-emphasis" };
-const _hoisted_52 = { class: "p115-form-fields" };
+const _hoisted_52 = { class: "text-caption text-medium-emphasis" };
+const _hoisted_53 = { class: "p115-form-fields" };
 
 const {computed,onMounted,onUnmounted,ref,watch} = await importShared('vue');
 
@@ -1095,8 +1099,11 @@ return (_ctx, _cache) => {
                                 (job.last_error)
                                   ? (_openBlock(), _createElementBlock("div", _hoisted_40, _toDisplayString(job.last_error), 1))
                                   : _createCommentVNode("", true),
+                                (job.status === 'failed' && job.next_retry_at)
+                                  ? (_openBlock(), _createElementBlock("div", _hoisted_41, " 已入重试队列" + _toDisplayString(job.retry_reason ? '（' + job.retry_reason + '）' : '') + "， " + _toDisplayString(fmtTime(job.next_retry_at)) + " 自动重试 ", 1))
+                                  : _createCommentVNode("", true),
                                 (job.updated_at)
-                                  ? (_openBlock(), _createElementBlock("div", _hoisted_41, " 更新于 " + _toDisplayString(fmtTime(job.updated_at)), 1))
+                                  ? (_openBlock(), _createElementBlock("div", _hoisted_42, " 更新于 " + _toDisplayString(fmtTime(job.updated_at)), 1))
                                   : _createCommentVNode("", true)
                               ]),
                               _: 2
@@ -1106,10 +1113,10 @@ return (_ctx, _cache) => {
                         }, 1032, ["class", "onClick"]))
                       }), 128)),
                       (!jobs.value.length)
-                        ? (_openBlock(), _createElementBlock("div", _hoisted_42, " 暂无剧集记录。首次扫描后, 监听路径下的剧集会按季出现在这里。 "))
+                        ? (_openBlock(), _createElementBlock("div", _hoisted_43, " 暂无剧集记录。首次扫描后, 监听路径下的剧集会按季出现在这里。 "))
                         : _createCommentVNode("", true),
-                      _createElementVNode("div", _hoisted_43, [
-                        _createElementVNode("span", _hoisted_44, "共 " + _toDisplayString(jobsTotal.value) + " 条", 1),
+                      _createElementVNode("div", _hoisted_44, [
+                        _createElementVNode("span", _hoisted_45, "共 " + _toDisplayString(jobsTotal.value) + " 条", 1),
                         _createVNode(_component_v_select, {
                           modelValue: jobsPageSize.value,
                           "onUpdate:modelValue": _cache[8] || (_cache[8] = $event => ((jobsPageSize).value = $event)),
@@ -1138,12 +1145,12 @@ return (_ctx, _cache) => {
                             default: _withCtx(() => [
                               _cache[83] || (_cache[83] = _createTextVNode(" 分享历史 ", -1)),
                               (selectedJobId.value)
-                                ? (_openBlock(), _createElementBlock("span", _hoisted_45, " 当前剧集: 点剧集卡片可切换 "))
+                                ? (_openBlock(), _createElementBlock("span", _hoisted_46, " 当前剧集: 点剧集卡片可切换 "))
                                 : _createCommentVNode("", true)
                             ]),
                             _: 1
                           }),
-                          _createElementVNode("div", _hoisted_46, [
+                          _createElementVNode("div", _hoisted_47, [
                             (history.value.length)
                               ? (_openBlock(), _createBlock(_component_v_table, {
                                   key: 0,
@@ -1178,17 +1185,17 @@ return (_ctx, _cache) => {
                                               _: 2
                                             }, 1032, ["color"])
                                           ]),
-                                          _createElementVNode("td", _hoisted_47, _toDisplayString(item.detail), 1)
+                                          _createElementVNode("td", _hoisted_48, _toDisplayString(item.detail), 1)
                                         ]))
                                       }), 128))
                                     ])
                                   ]),
                                   _: 1
                                 }))
-                              : (_openBlock(), _createElementBlock("div", _hoisted_48, " 暂无分享历史。点一张剧集卡片可只看该剧的历史, 不选则显示全部。 "))
+                              : (_openBlock(), _createElementBlock("div", _hoisted_49, " 暂无分享历史。点一张剧集卡片可只看该剧的历史, 不选则显示全部。 "))
                           ]),
-                          _createElementVNode("div", _hoisted_49, [
-                            _createElementVNode("span", _hoisted_50, "共 " + _toDisplayString(historyTotal.value) + " 条", 1),
+                          _createElementVNode("div", _hoisted_50, [
+                            _createElementVNode("span", _hoisted_51, "共 " + _toDisplayString(historyTotal.value) + " 条", 1),
                             _createVNode(_component_v_select, {
                               modelValue: historyPageSize.value,
                               "onUpdate:modelValue": _cache[10] || (_cache[10] = $event => ((historyPageSize).value = $event)),
@@ -1311,7 +1318,7 @@ return (_ctx, _cache) => {
                               items: completionRuleItems,
                               label: "剧集完结检查规则"
                             }, null, 8, ["modelValue"]),
-                            _createElementVNode("div", _hoisted_51, _toDisplayString(completionRuleHints[globalDialog.value.form.completion_rule]), 1)
+                            _createElementVNode("div", _hoisted_52, _toDisplayString(completionRuleHints[globalDialog.value.form.completion_rule]), 1)
                           ]),
                           _: 1
                         }),
@@ -1642,7 +1649,7 @@ return (_ctx, _cache) => {
                 }),
                 _createVNode(_component_v_card_text, null, {
                   default: _withCtx(() => [
-                    _createElementVNode("div", _hoisted_52, [
+                    _createElementVNode("div", _hoisted_53, [
                       _createVNode(_component_v_row, null, {
                         default: _withCtx(() => [
                           _createVNode(_component_v_col, {
@@ -1894,6 +1901,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-5359dd63"]]);
+const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-e6a1386e"]]);
 
 export { Page as default };

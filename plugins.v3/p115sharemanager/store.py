@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS share_jobs (
     temp_deleted_at REAL NOT NULL DEFAULT 0,
     deleted_at REAL NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    retry_reason TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL DEFAULT 0,
@@ -101,6 +103,17 @@ class ShareStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(_SCHEMA)
+        # v0.1.19 迁移: 失败重试队列字段 (旧库补列, 新库已含)
+        cols = {r[1] for r in self._conn.execute(
+            "PRAGMA table_info(share_jobs)")}
+        if "next_retry_at" not in cols:
+            self._conn.execute(
+                "ALTER TABLE share_jobs ADD COLUMN "
+                "next_retry_at REAL NOT NULL DEFAULT 0")
+        if "retry_reason" not in cols:
+            self._conn.execute(
+                "ALTER TABLE share_jobs ADD COLUMN "
+                "retry_reason TEXT NOT NULL DEFAULT ''")
         self._conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
             (str(SCHEMA_VERSION),))
